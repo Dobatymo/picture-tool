@@ -2,19 +2,19 @@ import logging
 import os
 import sys
 import webbrowser
-from collections import Counter, deque
+from collections import deque
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from datetime import datetime, timedelta
 from enum import Enum
 from fractions import Fraction
-from functools import _CacheInfo, lru_cache, partial
+from functools import lru_cache, partial
+from itertools import count
 from multiprocessing.connection import Client, Listener
 from operator import itemgetter
 from pathlib import Path
 from queue import Full, Queue
 from threading import Lock, Thread
 from typing import Any, Callable, Deque, Dict, Generic, List, NamedTuple, Optional, Sequence, Set, Tuple, Type, TypeVar
-from typing import Counter as CounterT
 
 import humanize
 from genutility.time import MeasureTime
@@ -31,6 +31,7 @@ except ImportError:
     from PySide2.QtWidgets import QAction, QActionGroup
 
 
+from .cache import CacheInfo, evictable_lru_cache
 from .shared_gui import (
     ImageTransformT,
     ImperfectTransform,
@@ -102,23 +103,23 @@ class PictureCache(QtCore.QObject):
     pic_loaded = QtCore.Signal(Path, int, QImageWithBuffer)
     pic_load_failed = QtCore.Signal(Path, int, Exception)
     pic_load_skipped = QtCore.Signal(Path, int)
+    _load_finished = QtCore.Signal(object, Path, int, object)
 
     auto_rotate: bool
     process: List[ImageTransformT]
 
-    outstanding_loads: Deque[Tuple[Path, int, bool, Tuple[ImageTransformT, ...]]]
-    ignored_loads: CounterT[Tuple[Path, int, bool, Tuple[ImageTransformT, ...]]]
-
     def __init__(self, size: Optional[int] = None) -> None:
         super().__init__()
         self.executor = ThreadPoolExecutor(max_workers=IMAGE_LOADER_NUM_WORKERS)
-        self.get = lru_cache(maxsize=size)(self._call)
+        self.get = evictable_lru_cache(maxsize=size)(self._call)
 
         self.auto_rotate = True
         self.process = []
 
-        self.outstanding_loads = deque()
-        self.ignored_loads = Counter()
+        self._load_ids = count()
+        self._pending_loads: Dict[int, Path] = {}
+        self._last_delivered = -1
+        self._load_finished.connect(self._deliver_load)
         self.futures: Set[Future] = set()  # set of non-cached futures
         self.futures_lock = Lock()
 
@@ -157,19 +158,28 @@ class PictureCache(QtCore.QObject):
 
         process = tuple(self.process)
         logger.debug("Cache load <%s> [frame=%d] [auto_rotate=%s] %r", path, frame, self.auto_rotate, process)
-        self.outstanding_loads.append((path, frame, self.auto_rotate, process))
         try:
             future = self.get(path, frame, self.auto_rotate, process)
         except RuntimeError as e:
             logger.info("Failed to load from cache: %s", e)
+            self.pic_load_skipped.emit(path, frame)
         else:
-            future.add_done_callback(partial(self.on_load_done, path, frame, self.auto_rotate, process))
+            load_id = next(self._load_ids)
+            self._pending_loads[load_id] = path
+            future.add_done_callback(partial(self.on_load_done, load_id, path, frame))
 
-    def cache_info(self) -> _CacheInfo:
+    def cache_info(self) -> CacheInfo:
         return self.get.cache_info()
 
     def cache_clear(self) -> None:
         self.get.cache_clear()
+
+    def evict(self, path: Path) -> None:
+        removed_path = path
+        self.get.cache_evict(lambda path, *_args, **_kwargs: path == removed_path)
+        for load_id, pending_path in list(self._pending_loads.items()):
+            if pending_path == path:
+                del self._pending_loads[load_id]
 
     def on_put_done(
         self, path: Path, frame: int, auto_rotate: bool, process: Tuple[ImageTransformT, ...], future: Future
@@ -210,69 +220,33 @@ class PictureCache(QtCore.QObject):
                 process,
             )
 
-    def on_load_done(
-        self, path: Path, frame: int, auto_rotate: bool, process: Tuple[ImageTransformT, ...], future: Future
-    ) -> None:
-        try:
-            with self.futures_lock:
-                self.futures.remove(future)
-            cached = False
-        except KeyError:
-            cached = True
+    def on_load_done(self, load_id: int, path: Path, frame: int, future: Future) -> None:
+        with self.futures_lock:
+            self.futures.discard(future)
+        self._load_finished.emit(load_id, path, frame, future)
 
-        key = (path, frame, auto_rotate, process)
-
-        if self.ignored_loads[key] == 0:
-            while True:
-                key_ = self.outstanding_loads.popleft()
-                if key == key_:
-                    break
-                else:
-                    self.ignored_loads.update([key_])
-        elif self.ignored_loads[key] == 1:
-            del self.ignored_loads[key]
+    @QtCore.Slot(object, Path, int, object)
+    def _deliver_load(self, load_id: int, path: Path, frame: int, future: Future) -> None:
+        # Check on the GUI thread because a completed load can still be queued when a photo is deleted.
+        if self._pending_loads.pop(load_id, None) is None or load_id < self._last_delivered:
             self.pic_load_skipped.emit(path, frame)
             return
-        elif self.ignored_loads[key] > 1:
-            self.ignored_loads.subtract([key])
-            self.pic_load_skipped.emit(path, frame)
-            return
-        else:
-            assert False
+        self._last_delivered = load_id
 
         try:
             image = future.result()
-            logger.debug(
-                "Cache load fulfilled (cached=%s) <%s> [frame=%d] [auto_rotate=%s] %r",
-                cached,
-                path,
-                frame,
-                auto_rotate,
-                process,
-            )
-            self.pic_loaded.emit(path, frame, image)
         except CancelledError as e:
-            logger.debug(
-                "Cache load cancelled (cached=%s) <%s> [frame=%d] [auto_rotate=%s] %r",
-                cached,
-                path,
-                frame,
-                auto_rotate,
-                process,
-            )
+            logger.debug("Cache load cancelled <%s> [frame=%d]", path, frame)
             self.pic_load_failed.emit(path, frame, e)
         except Exception as e:
-            logger.exception(
-                "Cache load error (cached=%s) <%s> [frame=%d] [auto_rotate=%s] %r",
-                cached,
-                path,
-                frame,
-                auto_rotate,
-                process,
-            )
+            logger.exception("Cache load error <%s> [frame=%d]", path, frame)
             self.pic_load_failed.emit(path, frame, e)
+        else:
+            logger.debug("Cache load fulfilled <%s> [frame=%d]", path, frame)
+            self.pic_loaded.emit(path, frame, image)
 
     def close(self) -> None:
+        self._pending_loads.clear()
         # make a thread-safe copy of the set, since `cancel` can modify the set during iteration.
         # don't call `cancel` under the lock,
         # since this might immediately call the callback method which will deadlock
@@ -963,6 +937,8 @@ class PictureWindow(QtWidgets.QMainWindow):
                 try:
                     p.rename(target)
                 except FileNotFoundError:
+                    if file_type == FileType.PICTURE:
+                        self.cache.evict(p)
                     QtWidgets.QMessageBox.warning(
                         self,
                         f"Cannot {verb[0]} {file_type}",
@@ -975,6 +951,9 @@ class PictureWindow(QtWidgets.QMainWindow):
                         self, f"Cannot {verb[0]} {file_type}", f"<{p}> could not be {verb[1]}: {e}"
                     )
                     return
+                else:
+                    if file_type == FileType.PICTURE:
+                        self.cache.evict(p)
 
             self.actions.append((Action.MOVE_FILES, rename_actions))  # doesn't undo `mkdir`
 
@@ -1078,7 +1057,11 @@ class PictureWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot(Path, QImageWithBuffer)
     def on_pic_loaded(self, path: Path, frame: int, image: QImageWithBuffer) -> None:
-        idx = self.paths.index(path)
+        try:
+            idx = self.paths.index(path)
+        except ValueError:
+            self.busy_sub()
+            return
         if self.loaded:
             prev_date = self.loaded["meta"].get("original")
         else:
@@ -1133,7 +1116,11 @@ class PictureWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot(Path, Exception)
     def on_pic_load_failed(self, path: Path, frame: int, e: Exception) -> None:
-        idx = self.paths.index(path)
+        try:
+            idx = self.paths.index(path)
+        except ValueError:
+            self.busy_sub()
+            return
         if isinstance(e, FileNotFoundError):
             del_path = self.paths.pop(idx)
             assert del_path == path, f"{path} was not found on disk, but {del_path} was removed from viewer"

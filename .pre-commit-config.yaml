@@ -43,6 +43,12 @@ repos:
   hooks:
   - id: uv-lock
     args: [--check]
+- repo: https://github.com/zizmorcore/zizmor-pre-commit
+  rev: v1.33.1
+  hooks:
+  - id: zizmor
+    language_version: python3.13
+    args: [--fix=safe, --offline]
 - repo: https://github.com/Yelp/detect-secrets
   rev: v1.5.0
   hooks:
