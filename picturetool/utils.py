@@ -430,7 +430,8 @@ def pd_sort_within_group_slow(
 
     # set `group_keys` to `True`, otherwise `sort` isn't working...
     # and even with that fix, the whole thing is broken in pandas<1.5...
-    df = df.groupby(group_by_column, sort=sort_groups, group_keys=True).apply(multisort)
+    # Select the columns explicitly to keep the grouping column in pandas 3.
+    df = df.groupby(group_by_column, sort=sort_groups, group_keys=True)[list(df.columns)].apply(multisort)
     # drop column added by `group_keys=True`
     df = df.reset_index(0, drop=True)
 

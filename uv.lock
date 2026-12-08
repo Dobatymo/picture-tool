@@ -8073,6 +8073,14 @@ dev = [
     { name = "setuptools", version = "75.3.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.9'" },
     { name = "setuptools", version = "81.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.9'" },
 ]
+test = [
+    { name = "faiss-cpu", version = "1.8.0.post1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.9'" },
+    { name = "faiss-cpu", version = "1.13.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.9.*'" },
+    { name = "faiss-cpu", version = "1.13.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.10'" },
+    { name = "pyside2", marker = "python_full_version < '3.9'" },
+    { name = "pyside6", version = "6.10.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.9.*'" },
+    { name = "pyside6", version = "6.11.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.10'" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -8157,6 +8165,11 @@ dev = [
     { name = "pyexiv2", specifier = ">=2.15.4" },
     { name = "pyinstaller", specifier = ">=6.19" },
     { name = "setuptools", specifier = ">=75.3.2" },
+]
+test = [
+    { name = "faiss-cpu", specifier = ">=1.7.3" },
+    { name = "pyside2", marker = "python_full_version < '3.9'", specifier = ">=5.15.2.1" },
+    { name = "pyside6", marker = "python_full_version >= '3.9'", specifier = ">=6.8.0.2" },
 ]
 
 [[package]]

@@ -2,7 +2,7 @@ import logging
 import os
 from pathlib import Path
 from random import randrange
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, ClassVar, Dict, List, Optional, Tuple
 
 import lightning.pytorch as pl
 import piexif
@@ -45,23 +45,23 @@ def get_orientation(img: Image) -> int:
 
     try:
         d = piexif.load(exif)
-    except piexif._exceptions.InvalidImageDataError:
-        raise NoOrientationInfoError("Bad exif info")
+    except piexif._exceptions.InvalidImageDataError as e:
+        raise NoOrientationInfoError("Bad exif info") from e
 
     try:
         return d["0th"][piexif.ImageIFD.Orientation]
-    except KeyError:
-        raise NoOrientationInfoError("No orientation info in exif")
+    except KeyError as e:
+        raise NoOrientationInfoError("No orientation info in exif") from e
 
 
 class AugmentedRotationDataset(Dataset):
-    rot_map = {
+    rot_map: ClassVar[Dict[int, int]] = {
         1: 0,
         3: 2,
         6: 1,
         8: 3,
     }
-    rot_actions = {
+    rot_actions: ClassVar[Dict[int, Image.Transpose]] = {
         1: Image.Transpose.ROTATE_90,
         2: Image.Transpose.ROTATE_180,
         3: Image.Transpose.ROTATE_270,
@@ -91,8 +91,8 @@ class AugmentedRotationDataset(Dataset):
 
         try:
             label = cls.rot_map[orientation]
-        except KeyError:
-            raise ValueError(f"Unsupported orientation {orientation} in {path}")
+        except KeyError as e:
+            raise ValueError(f"Unsupported orientation {orientation} in {path}") from e
 
         return label
 
@@ -121,7 +121,7 @@ class AugmentedRotationDataset(Dataset):
         with open(path, "rb") as fr:
             img = Image.open(fr).convert("RGB")
 
-        dy = randrange(0, 4)  # nosec
+        dy = randrange(0, 4)  # noqa: S311 - image augmentation
 
         if dy != 0:
             img = img.transpose(self.rot_actions[dy])

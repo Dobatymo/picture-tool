@@ -20,7 +20,7 @@ class TestC2pa(MyTestCase):
 
     def test_c2pa_json_bad_manifest(self):
         validation_state = "Invalid"
-        result = c2pa_json("c2pa-org_public-testfiles/adobe-20220124-C-mod.jpg")
+        result = c2pa_json("c2pa-org_public-testfiles/adobe-20220124-E-dat-CA.jpg")
         self.assertEqual(validation_state, result["validation_state"])
 
 

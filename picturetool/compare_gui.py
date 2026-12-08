@@ -914,7 +914,7 @@ class TableWidget(QtWidgets.QWidget):
         elif path.endswith(".json"):
             # fixme: to_json drops timezone info from datetimes
             # https://github.com/pandas-dev/pandas/issues/12997
-            self.model.df.to_json(path, "table", force_ascii=False, indent=2)
+            self.model.df.to_json(path, orient="table", force_ascii=False, indent=2)
         else:
             raise ValueError(f"Invalid file extension: {path}")
 

@@ -116,6 +116,11 @@ dev = [
   "pyinstaller>=6.19",
   "setuptools>=75.3.2",
 ]
+test = [
+  "faiss-cpu>=1.7.3",
+  "pyside2>=5.15.2.1; python_version<'3.9'",
+  "pyside6>=6.8.0.2; python_version>='3.9'",
+]
 
 [tool.uv]
 # piexif-fork supplies the piexif module required by transitive dependencies.

@@ -9,58 +9,53 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
-      with:
-        python-version: 3.8
-    - name: Install dependencies
-      run: |
-        python -m pip install -U pip wheel
-        python -m pip install black isort flake8 bandit[toml]
-    - run: python -m black . --check
-    - run: python -m isort . --check-only
-    - run: python -m flake8 .
-    - run: python -m bandit . --recursive -c pyproject.toml
+    - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+    - run: uvx ruff@0.16.9 check .
+    - run: uvx ruff@0.16.9 format --check .
 
-  test-3-8:
+  test:
     needs: lint
     strategy:
       matrix:
-        os: [ubuntu-22.04, macos-14, windows-2019]
-        python-version: ['3.8', '3.9']
+        os: [ubuntu-22.04, macos-15, windows-2022]
+        python-version: ['3.8', '3.9', '3.10', '3.11', '3.12', '3.13']
+        exclude:
+        - os: macos-15
+          python-version: '3.8'
+        # The locked turbojpeg release has no macOS ARM64 wheel for Python 3.13.
+        - os: macos-15
+          python-version: '3.13'
+        include:
+        # The locked PySide2 and rawpy builds for macOS Python 3.8 require Intel.
+        - os: macos-15-intel
+          python-version: '3.8'
       fail-fast: false
     runs-on: ${{ matrix.os }}
 
     steps:
     - uses: actions/checkout@v4
+    - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
     - uses: actions/setup-python@v5
+      id: python
       with:
         python-version: ${{ matrix.python-version }}
+    - name: Install EGL runtime for PySide6
+      if: runner.os == 'Linux' && matrix.python-version != '3.8'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends libegl1
     - name: Install
+      env:
+        UV_PYTHON: ${{ steps.python.outputs.python-path }}
+      run: uv sync --locked --no-dev --group test
+    - name: Fetch C2PA test images
+      if: matrix.python-version != '3.8' && matrix.python-version != '3.9'
+      shell: bash
+      working-directory: c2pa-org_public-testfiles
       run: |
-        python -m pip install -U pip wheel poetry==1.8.5
-        python -m poetry install -E ml -E gui
+        base_url=https://raw.githubusercontent.com/c2pa-org/public-testfiles/22beccc075707475b038d8789d0136c009e43143/legacy/1.4/image/jpeg
+        for image in adobe-20220124-A.jpg adobe-20220124-C.jpg adobe-20220124-E-dat-CA.jpg; do
+          curl --fail --silent --show-error --location "$base_url/$image" --output "$image"
+        done
     - name: Run tests
-      run: |
-        python -m poetry run python -OO -m unittest discover -v -s tests
-
-  test-3-10:
-    needs: lint
-    strategy:
-      matrix:
-        os: [ubuntu-22.04, macos-14, windows-2019]
-        python-version: ['3.10', '3.11', '3.12']
-      fail-fast: false
-    runs-on: ${{ matrix.os }}
-
-    steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
-      with:
-        python-version: ${{ matrix.python-version }}
-    - name: Install
-      run: |
-        python -m pip install -U pip wheel poetry==1.8.5
-        python -m poetry install -E ml -E gui
-    - name: Run tests
-      run: |
-        python -m poetry run python -OO -m unittest discover -v -s tests
+      run: uv run --locked --no-dev --group test python -OO -m unittest discover -v -s tests

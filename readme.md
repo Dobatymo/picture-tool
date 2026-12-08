@@ -7,7 +7,8 @@ This is a collection of several picture/image/photo related software.
 - `torch` is only available as wheels for x64 for macOS for `<2.3`. `>=2.3` only has wheels for arm64.
 - `scikit-image==0.18.3` (used for Python 3.8 and 3.9) only has x64 wheels available.
 
-Because of that, Python 3.8 and 3.9 is tested with macOS 13 x64 on GitHub.
+GitHub Actions tests Python 3.8 on Intel macOS because its locked PySide2 and rawpy wheels require x64 on macOS.
+The Python 3.9 through 3.12 macOS jobs use ARM64 runners.
 
 # Install
 
