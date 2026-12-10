@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Picture Tool sidecar",
+  "description": "Save this file beside the source image with .json appended to its full filename.",
+  "type": "object",
+  "required": ["name", "ops"],
+  "additionalProperties": false,
+  "properties": {
+    "name": {
+      "description": "Identifies the file as a Picture Tool sidecar.",
+      "const": "picture-tool-sidecar"
+    },
+    "ops": {
+      "description": "Apply these edits in list order. The first edit uses the EXIF-oriented source image. Each later edit uses the preceding result.",
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {"$ref": "#/$defs/warp"},
+          {"$ref": "#/$defs/crop"},
+          {"$ref": "#/$defs/transpose"},
+          {"$ref": "#/$defs/filter"}
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "point": {
+      "description": "A pixel pair in the current image. The first value is x from the left edge. The second is y from the top edge. Fractional coordinates are allowed.",
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {"type": "number", "minimum": 0}
+    },
+    "filter": {
+      "description": "Force a Picture Tool filter for this image.",
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "Choose a filter. Each option uses Picture Tool's defaults.\ngrayscale converts colors to shades of gray.\nautocontrast stretches the tonal range.\ninvert reverses light and dark values or produces a color negative.\nequalize_histogram redistributes grayscale tones.\notsu_threshold uses a single threshold chosen from the image histogram.\ndespeckle removes isolated spots with a median filter.\nlocal_contrast enhances contrast in different regions using CLAHE.\nsauvola_threshold chooses thresholds from local neighborhoods, with window size based on image dimensions.\nli_threshold selects a single threshold by minimizing cross entropy.\nThe three threshold operations produce black-and-white images.",
+          "enum": [
+            "grayscale", "autocontrast", "invert", "equalize_histogram", "otsu_threshold",
+            "despeckle", "local_contrast", "sauvola_threshold", "li_threshold"
+          ]
+        }
+      }
+    },
+    "crop": {
+      "description": "Keep a rectangular region of the current image. The rectangle must fit within the image and have positive width and height.",
+      "type": "object",
+      "required": ["name", "left", "top", "right", "bottom"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"const": "crop", "description": "Crop to the given rectangle."},
+        "left": {
+          "$ref": "#/$defs/pixel_edge",
+          "description": "The x-coordinate of the first included column."
+        },
+        "top": {
+          "$ref": "#/$defs/pixel_edge",
+          "description": "The y-coordinate of the first included row."
+        },
+        "right": {
+          "$ref": "#/$defs/pixel_edge",
+          "description": "The x-coordinate of the first excluded column. Use the image width to include the last column."
+        },
+        "bottom": {
+          "$ref": "#/$defs/pixel_edge",
+          "description": "The y-coordinate of the first excluded row. Use the image height to include the last row."
+        }
+      }
+    },
+    "pixel_edge": {
+      "description": "A nonnegative whole-pixel position measured from the left or top edge.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "transpose": {
+      "description": "Rotate or mirror the current image without resampling its pixels.",
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "Choose a fixed rotation or flip.\nrotate_left turns the image 90 degrees counterclockwise.\nrotate_right turns the image 90 degrees clockwise.\nrotate_180 turns the image upside down.\nflip_horizontal mirrors the image left to right.\nflip_vertical mirrors the image top to bottom.",
+          "enum": ["rotate_left", "rotate_right", "rotate_180", "flip_horizontal", "flip_vertical"]
+        }
+      }
+    },
+    "warp": {
+      "description": "Map four source points to an upright rectangle and use the lengths of opposite edges to size the output. The source points must form a convex quadrilateral in clockwise order.",
+      "type": "object",
+      "required": ["name", "top_left", "top_right", "bottom_right", "bottom_left"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"const": "warp", "description": "Correct perspective using the four named corners."},
+        "top_left": {
+          "$ref": "#/$defs/point",
+          "description": "The source point that should become the top-left corner of the output."
+        },
+        "top_right": {
+          "$ref": "#/$defs/point",
+          "description": "The source point that should become the top-right corner of the output."
+        },
+        "bottom_right": {
+          "$ref": "#/$defs/point",
+          "description": "The source point that should become the bottom-right corner of the output."
+        },
+        "bottom_left": {
+          "$ref": "#/$defs/point",
+          "description": "The source point that should become the bottom-left corner of the output."
+        }
+      }
+    }
+  }
+}

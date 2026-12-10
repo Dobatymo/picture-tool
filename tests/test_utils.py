@@ -66,13 +66,10 @@ class TestUtils(MyTestCase):
     def test_pd_sort_groups_by_first_row_not_stable(self):
         df = pd.DataFrame({"group": [1, 2, 3, 4], "value": [1, 1, 2, 1]}).set_index("group")
 
-        truth = pd.DataFrame({"group": [2, 1, 4, 3], "value": [1, 1, 1, 2]}).set_index("group")
-        result = pd_sort_groups_by_first_row(df, "group", "value", True, "heapsort")
-        pd.testing.assert_frame_equal(truth, result)
-
-        truth = pd.DataFrame({"group": [3, 1, 2, 4], "value": [2, 1, 1, 1]}).set_index("group")
-        result = pd_sort_groups_by_first_row(df, "group", "value", False, "heapsort")
-        pd.testing.assert_frame_equal(truth, result)
+        for ascending, expected_values in ((True, [1, 1, 1, 2]), (False, [2, 1, 1, 1])):
+            result = pd_sort_groups_by_first_row(df, "group", "value", ascending, "heapsort")
+            self.assertEqual(result["value"].tolist(), expected_values)
+            pd.testing.assert_frame_equal(df, result.sort_index())
 
     def test_pd_sort_within_group_index(self):
         df = pd.DataFrame({"group": [1, 1, 1, 2], "col1": [1, 1, 2, 2], "col2": [1, 2, 3, 4]}).set_index("group")

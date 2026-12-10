@@ -8,10 +8,42 @@ from genutility.test import MyTestCase
 from piexif._common import split_into_segments
 from PIL import Image
 
-from picturetool.shared_gui import _update_jpeg_exif, jpeg_fix_orientation, read_qt_image, rotate_save
+from picturetool.shared_gui import QtGui, _update_jpeg_exif, jpeg_fix_orientation, read_qt_image, rotate_save
 
 
 class SharedGuiTest(MyTestCase):
+    def test_qimage_uses_packed_rows_at_odd_widths(self):
+        cases = (
+            ("1", 9, 2, 255, QtGui.QImage.Format_Mono),
+            ("L", 3, 3, 225, QtGui.QImage.Format_Grayscale8),
+            ("I;16", 3, 6, 50001, QtGui.QImage.Format_Grayscale16),
+            ("RGB", 3, 9, (10, 20, 30), QtGui.QImage.Format_RGB888),
+        )
+        for mode, width, stride, color, qimage_format in cases:
+            with self.subTest(mode=mode), TemporaryDirectory() as folder, Image.new(mode, (width, 2)) as image:
+                photo = Path(folder) / "scan.tif"
+                image.putpixel((width - 1, 1), color)
+                image.save(photo)
+                preview = read_qt_image(photo)
+                self.assertEqual(preview.image.format(), qimage_format)
+                self.assertEqual(preview.image.bytesPerLine(), stride)
+                self.assertEqual(preview.image.pixelColor(width - 1, 0).red(), 0)
+                pixel = preview.image.pixelColor(width - 1, 1)
+                if mode == "I;16":
+                    self.assertAlmostEqual(pixel.redF(), color / 65535, places=6)
+                else:
+                    rgb = color if mode == "RGB" else (color,) * 3
+                    self.assertEqual(pixel.getRgb(), (*rgb, 255))
+
+    def test_qimage_preserves_png_transparency_with_a_packed_stride(self):
+        with TemporaryDirectory() as folder, Image.new("L", (3, 2)) as image:
+            photo = Path(folder) / "scan.png"
+            image.putpixel((2, 1), 120)
+            image.save(photo, transparency=0)
+            preview = read_qt_image(photo)
+            self.assertEqual(preview.image.pixelColor(0, 0).alpha(), 0)
+            self.assertEqual(preview.image.pixelColor(2, 1).getRgb(), (120, 120, 120, 255))
+
     def test_rotation_preserves_unrelated_metadata(self):
         for thumbnail in (False, True):
             for orientation in (1, 6):

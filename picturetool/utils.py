@@ -557,6 +557,9 @@ def get_exif_dates(exif: dict) -> Dict[str, datetime]:
 
 
 class HashDB(FileDbWithId):
+    def __init__(self, path: str) -> None:
+        FileDbWithId.__init__(self, path, "picture-hashes")
+
     @classmethod
     def derived(cls):
         return [
@@ -570,9 +573,6 @@ class HashDB(FileDbWithId):
             ("iptc", "BLOB", "?"),
             ("photoshop", "BLOB", "?"),
         ]
-
-    def __init__(self, path: str) -> None:
-        FileDbWithId.__init__(self, path, "picture-hashes")
 
 
 def group_sorted_pairs(pairs: Iterable[Tuple[T, T]]) -> Iterator[List[T]]:

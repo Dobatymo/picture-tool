@@ -31,12 +31,6 @@ class PictureWindow:
         cv2.startWindowThread()  # doesn't really do anything
         cv2.namedWindow(name, cv2.WINDOW_NORMAL)
 
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *args):
-        cv2.destroyAllWindows()
-
     def show(self, im: RawImage, size: Optional[Tuple[int, int]] = None, from_: str = "rgb") -> None:
         if size:
             im = cv2.resize(im, size)
@@ -62,6 +56,12 @@ class PictureWindow:
 
         self.show(im)
 
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args):
+        cv2.destroyAllWindows()
+
 
 def crop(img: RawImage, loc: Location, context: Tuple[int, int, int, int] = (0, 0, 0, 0)) -> RawImage:
     top, right, bottom, left = loc  # face_recognition style
@@ -78,6 +78,13 @@ def crop(img: RawImage, loc: Location, context: Tuple[int, int, int, int] = (0, 
 
 
 class FaceStorage:
+    @staticmethod
+    def _get_versions() -> Dict[str, str]:
+        return {
+            "dlib": dlib.__version__,
+            "face_recognition": face_recognition.__version__,
+        }
+
     def __init__(self, strict_bound: float, suggest_bound: float) -> None:
         if suggest_bound <= strict_bound:
             raise ValueError("strict_bound must be smaller than suggest_bound")
@@ -91,13 +98,6 @@ class FaceStorage:
         self._names: List[str] = []
 
         self._versions = self._get_versions()
-
-    @staticmethod
-    def _get_versions() -> Dict[str, str]:
-        return {
-            "dlib": dlib.__version__,
-            "face_recognition": face_recognition.__version__,
-        }
 
     def add(self, encoding: Encoding, name: str) -> None:
         if not name:
@@ -168,17 +168,17 @@ def get_faces(paths: Iterable[PathType]) -> Iterator[Tuple[PathType, Location, E
 
 
 class VectorStorage:
-    def __init__(self) -> None:
-        self.d: DefaultDict[str, Dict[Location, Encoding]] = defaultdict(dict)
-
-        self._versions = self._get_versions()
-
     @staticmethod
     def _get_versions() -> Dict[str, str]:
         return {
             "dlib": dlib.__version__,
             "face_recognition": face_recognition.__version__,
         }
+
+    def __init__(self) -> None:
+        self.d: DefaultDict[str, Dict[Location, Encoding]] = defaultdict(dict)
+
+        self._versions = self._get_versions()
 
     def add(self, path: str, location: Location, encoding: Encoding) -> None:
         if not isinstance(path, str):

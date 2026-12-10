@@ -5,6 +5,7 @@ __pycache__/
 *.py[cod]
 *.pyz
 *.egg-info
+.venv/
 build/
 dist/
 .mypy_cache/

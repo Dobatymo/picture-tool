@@ -434,20 +434,6 @@ class GroupedPictureView(QtWidgets.QTableView):
 class PrioritizeWidget(QtWidgets.QWidget):
     prioritize = QtCore.Signal(pd.DataFrame)
 
-    @staticmethod
-    def get_dtypefuncs(functions: Dict[Tuple[type, str], Callable]) -> Dict[type, List[str]]:
-        dtypefuncs = defaultdict(list)
-        for dtype, name in functions:
-            dtypefuncs[dtype].append(name)
-        return dict(dtypefuncs)
-
-    @staticmethod
-    def get_funcsargs(functions: Dict[Tuple[type, str], Callable]) -> Dict[str, int]:
-        funcsargs = {(name, len(signature(func).parameters) - 1) for (dtype, name), func in functions.items()}
-        out = dict(funcsargs)
-        assert len(funcsargs) == len(out)
-        return out
-
     def __init__(self, df: pd.DataFrame, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
         self.df = df
@@ -499,6 +485,20 @@ class PrioritizeWidget(QtWidgets.QWidget):
         self.layout.addLayout(self.buttons_bottom)
 
         self.on_dropdown_col_changed(0)  # init to first
+
+    @staticmethod
+    def get_dtypefuncs(functions: Dict[Tuple[type, str], Callable]) -> Dict[type, List[str]]:
+        dtypefuncs = defaultdict(list)
+        for dtype, name in functions:
+            dtypefuncs[dtype].append(name)
+        return dict(dtypefuncs)
+
+    @staticmethod
+    def get_funcsargs(functions: Dict[Tuple[type, str], Callable]) -> Dict[str, int]:
+        funcsargs = {(name, len(signature(func).parameters) - 1) for (dtype, name), func in functions.items()}
+        out = dict(funcsargs)
+        assert len(funcsargs) == len(out)
+        return out
 
     def get_commands(self) -> List[Dict[str, Any]]:
         return [json.loads(self.listview.item(item).text()) for item in range(self.listview.count())]

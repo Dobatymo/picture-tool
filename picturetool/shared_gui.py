@@ -5,7 +5,7 @@ from copy import deepcopy
 from fractions import Fraction
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import piexif
@@ -14,11 +14,14 @@ import rawpy
 import turbojpeg
 from genutility.pillow import NoActionNeeded, fix_orientation
 from piexif._load import _ExifReader
-from PIL import Image
+from PIL import ExifTags, Image
 from PIL import TiffImagePlugin as tiff
 from pillow_heif import register_heif_opener
 from typing_extensions import Self
 
+from .darktable import Edit, LegacyOriginalCrop, SidecarData, read_sidecar
+from .filters import grayscale_preview, is_high_bit_grayscale
+from .sidecar import FILTERS, read_json_sidecar
 from .utils import extensions_raw, get_exif_dates
 
 try:
@@ -179,8 +182,71 @@ def adjust_gamma(img: Image.Image, inv_gamma_in: float, inv_gamma_out: float = 1
     img.paste(image_data)
 
 
+def _orient(image: Image.Image, orientation: int) -> Image.Image:
+    if orientation == 1:
+        return image
+    return fix_orientation(image, {"0th": {piexif.ImageIFD.Orientation: orientation}})
+
+
+def _apply_edits(
+    image: Image.Image, edits: Sequence[Edit], transforms: List[str], path: Path
+) -> Tuple[Image.Image, Optional[str]]:
+    for name, edit in edits:
+        try:
+            image = edit(image)
+        except (ValueError, OSError) as exc:
+            logger.warning("Applying %s to <%s> failed: %s", name, path, exc)
+            return image, f"Could not apply {name}. {exc}"
+        transforms.append(name)
+    return image, None
+
+
+def _apply_geometry(
+    image: Image.Image,
+    settings: SidecarData,
+    picture_edits: Tuple[Edit, ...],
+    exif_orientation: int,
+    auto_rotate: bool,
+    transforms: List[str],
+    path: Path,
+) -> Tuple[Image.Image, Optional[str]]:
+    edits = tuple(
+        (name, edit.for_source(image.size, exif_orientation) if isinstance(edit, LegacyOriginalCrop) else edit)
+        for name, edit in settings.edits
+    )
+    index = settings.orientation_index
+    image, warning = _apply_edits(image, edits[:index], transforms, path)
+    remaining = () if warning is not None else edits[index:] + picture_edits
+
+    restore_orientation = 1
+    if settings.orientation is not None:
+        image = _orient(image, settings.orientation)
+        transforms.append("darktable-orientation")
+    elif exif_orientation != 1 and (auto_rotate or any(name not in FILTERS for name, _ in remaining)):
+        try:
+            image = _orient(image, exif_orientation)
+        except ValueError as exc:
+            logger.warning("Could not fix orientation of <%s>: %s", path, exc)
+        else:
+            if auto_rotate:
+                transforms.append("rotate")
+            else:
+                # Geometry uses oriented coordinates even when viewer EXIF auto-rotate is off.
+                restore_orientation = {6: 8, 8: 6}.get(exif_orientation, exif_orientation)
+
+    if warning is None:
+        image, warning = _apply_edits(image, remaining, transforms, path)
+    return _orient(image, restore_orientation), warning
+
+
 def read_qt_image(
-    path: Path, frame: int = 0, auto_rotate: bool = True, process: Optional[Iterable[ImageTransformT]] = None
+    path: Path,
+    frame: int = 0,
+    auto_rotate: bool = True,
+    process: Optional[Iterable[ImageTransformT]] = None,
+    darktable_sidecar: Optional[Path] = None,
+    original: bool = False,
+    picture_sidecar: Optional[Path] = None,
 ) -> QImageWithBuffer:
     """Uses `pillow` to read a QPixmap from `path`.
     This supports more image formats than Qt directly.
@@ -194,31 +260,29 @@ def read_qt_image(
     """
 
     modemap = {
-        "1": QtGui.QImage.Format_Mono,  # fixme: or Format_MonoLSB?
-        "L": QtGui.QImage.Format_Grayscale8,
-        "I;16": QtGui.QImage.Format_Grayscale16,
-        "RGB": QtGui.QImage.Format_RGB888,
-        "BGR;24": QtGui.QImage.Format_BGR888,
-        "RGBA": QtGui.QImage.Format_RGBA8888,
-        "RGBX": QtGui.QImage.Format_RGBX8888,
-        "RGBa": QtGui.QImage.Format_RGBA8888_Premultiplied,
-    }
-
-    modebits = {
-        "1": 1,
-        "L": 8,
-        "I;16": 16,
-        "RGB": 24,
-        "BGR;24": 24,
-        "RGBA": 32,
-        "RGBX": 32,
-        "RGBa": 32,
+        "1": (QtGui.QImage.Format_Mono, 1),
+        "L": (QtGui.QImage.Format_Grayscale8, 8),
+        "I;16": (QtGui.QImage.Format_Grayscale16, 16),
+        "RGB": (QtGui.QImage.Format_RGB888, 24),
+        "BGR;24": (QtGui.QImage.Format_BGR888, 24),
+        "RGBA": (QtGui.QImage.Format_RGBA8888, 32),
+        "RGBX": (QtGui.QImage.Format_RGBX8888, 32),
+        "RGBa": (QtGui.QImage.Format_RGBA8888_Premultiplied, 32),
     }
 
     _path = os.fspath(path)
+    picture_edits = ()
+    if picture_sidecar is not None and not original:
+        picture_edits = read_json_sidecar(picture_sidecar) or ()
+    json_geometry = any(name not in FILTERS for name, _ in picture_edits)
+    sidecar = SidecarData()
+    if darktable_sidecar is not None:
+        sidecar = read_sidecar(darktable_sidecar, original=original or json_geometry)
+    has_geometry = json_geometry or sidecar.orientation is not None or bool(sidecar.edits)
 
     meta: Dict[str, Any] = {
         "transforms": [],
+        "sidecar-metadata": sidecar.metadata,
     }
 
     if has_c2pa:
@@ -236,9 +300,14 @@ def read_qt_image(
     else:
         meta["c2pa"] = None
 
+    exif_orientation = 1
     if path.suffix.lower() in extensions_raw:
         with rawpy.imread(_path) as raw:
-            rgb = raw.postprocess()  # ndarray[h,w,c]
+            if has_geometry:
+                exif_orientation = {3: 3, 5: 8, 6: 6}.get(raw.sizes.flip, 1)
+                rgb = raw.postprocess(user_flip=0)
+            else:
+                rgb = raw.postprocess()  # ndarray[h,w,c]
             meta["transforms"].append("raw-to-rgb")
 
             """with pyexiv2.Image(path) as metafile:
@@ -282,23 +351,26 @@ def read_qt_image(
         elif srgb is not None:
             meta["srgb-rendering-intent"] = srgb
 
-        img.load()  # necessary for PNG exif data to be loaded if available
+        if img.format == "TIFF":
+            tiff_orientation = img.getexif().get(ExifTags.Base.Orientation, 1)
+            if tiff_orientation in (5, 6, 7, 8):
+                # Pillow can memory-map unrotated TIFF pixels using the oriented dimensions.
+                img.filename = ""
+            img.load()
+            if has_geometry:
+                # Pillow applies EXIF while loading. Restore the sensor orientation for the sidecar pipeline.
+                exif_orientation = tiff_orientation
+                if exif_orientation in range(2, 9):
+                    img = _orient(img, {6: 8, 8: 6}.get(exif_orientation, exif_orientation))
+        else:
+            img.load()  # necessary for PNG EXIF data to be available
 
         if img.info.get("exif"):
             exif = piexif.load(img.info["exif"])
+            exif_orientation = exif["0th"].get(piexif.ImageIFD.Orientation, exif_orientation)
             exif_gamma = exif["Exif"].get(piexif.ExifIFD.Gamma, None)
             if exif_gamma is not None:
                 logger.info("exif.gamma: %s", exif_gamma)
-
-            if auto_rotate:
-                try:
-                    img = fix_orientation(img, exif)
-                except (NoActionNeeded, KeyError):
-                    pass
-                except ValueError as e:
-                    logger.warning("Could not fix orientation of <%s> [frame=%d]: %s", _path, frame, e)
-                else:
-                    meta["transforms"].append("rotate")
 
             meta.update(
                 {
@@ -323,8 +395,17 @@ def read_qt_image(
         else:
             meta["depth_images"] = []
 
-        if process:
+        img, warning = _apply_geometry(
+            img, sidecar, picture_edits, exif_orientation, auto_rotate, meta["transforms"], path
+        )
+        if warning is not None:
+            meta["sidecar-warning"] = warning
+
+        if process and not original:
+            applied_filters = tuple(FILTERS[name] for name in meta["transforms"] if name in FILTERS)
             for func in process:
+                if any(func is applied for applied in applied_filters):
+                    continue
                 try:
                     img = func(img)
                     meta["transforms"].append(func.__name__)
@@ -334,17 +415,22 @@ def read_qt_image(
                     )
                     raise
 
-        if img.mode not in modemap or (img.width * modebits[img.mode]) % 32 != 0:
-            # Unsupported image mode or image scanlines not 32-bit aligned
+        if img.mode not in modemap and is_high_bit_grayscale(img.mode):
+            img = grayscale_preview(img)
+            meta["transforms"].append("convert-grayscale-for-preview")
+        if img.mode not in modemap or (img.mode in ("1", "L", "RGB") and "transparency" in img.info):
             img = img.convert("RGBA")
             meta["transforms"].append("convert-color-to-rgba")
 
-        # QImage simply references the QByteArray. So you need to keep it around.
-
-        qimg_format = modemap[img.mode]
+        width, height = img.size
+        qimg_format, bits_per_pixel = modemap[img.mode]
+        bytes_per_line = (width * bits_per_pixel + 7) // 8
         b = QtCore.QByteArray(img.tobytes())
 
-    qimg = QtGui.QImage(b, img.size[0], img.size[1], qimg_format)  # , img.close
+    qimg = QtGui.QImage(b, width, height, bytes_per_line, qimg_format)
+    if qimg_format == QtGui.QImage.Format_Mono:
+        qimg.setColorTable([0xFF000000, 0xFFFFFFFF])
+    # QImage simply references the QByteArray. So you need to keep it around.
     return QImageWithBuffer(qimg, b, meta)
 
 
@@ -624,27 +710,6 @@ def _equalize_hist_cv2(img: Image.Image) -> Image.Image:
         raise ValueError("Only grayscale images can be equalized")
     arr = cv2.equalizeHist(arr)
     return Image.fromarray(arr, "L")
-
-
-def _equalize_hist_skimage(img: Image.Image) -> Image.Image:
-    """Histogram equalization using scikit-image.
-    Supports all grayscale images.
-    slow 8-bit: 0.36s, 16-bit: 0.67s
-    """
-
-    import numpy as np
-    from skimage.exposure import equalize_hist
-
-    arr = np.array(img)
-    if len(arr.shape) != 2:
-        raise ValueError("Only grayscale images can be equalized")
-    arr = equalize_hist(arr, nbins=256) * 256
-    arr = arr.astype(np.uint8)
-    return Image.fromarray(arr, "L")
-
-
-def _grayscale(img: Image.Image) -> Image.Image:
-    return img.convert("L")
 
 
 class TranslateTjException:

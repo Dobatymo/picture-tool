@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 from fractions import Fraction
 from functools import lru_cache, partial
+from html import escape
 from itertools import count
 from multiprocessing.connection import Client, Listener
 from operator import itemgetter
@@ -20,7 +21,6 @@ import humanize
 from genutility.time import MeasureTime
 from houtu import ReverseGeocode
 from natsort import os_sorted
-from PIL import ImageOps
 from typing_extensions import Concatenate
 
 try:
@@ -32,19 +32,30 @@ except ImportError:
 
 
 from .cache import CacheInfo, evictable_lru_cache
+from .darktable import Sidecar, SidecarMetadata, find_sidecar
+from .filters import (
+    autocontrast,
+    despeckle,
+    equalize_histogram,
+    grayscale,
+    invert,
+    li_threshold,
+    local_contrast,
+    otsu_threshold,
+    sauvola_threshold,
+)
 from .shared_gui import (
     ImageTransformT,
     ImperfectTransform,
     PixmapViewer,
     QImageWithBuffer,
     QSystemTrayIconWithMenu,
-    _equalize_hist_skimage,
-    _grayscale,
     crop_half_save,
     read_qt_image,
     rotate_save,
     rotate_save_meta,
 )
+from .sidecar import find_json_sidecar
 from .utils import MyFraction, extensions_images, show_in_file_manager
 
 if sys.version_info >= (3, 11):
@@ -59,17 +70,11 @@ IMAGE_LOADER_NUM_WORKERS = 2
 IMAGE_CACHE_SIZE = 10
 UNDO_LIST_SIZE = 10
 QT_DEFAULT_WINDOW_FLAGS = QtCore.Qt.WindowFlags()
-_grayscale.__name__ = "grayscale"
 
 
 class GpsDms(NamedTuple):
     lat: Sequence[Fraction]
     lon: Sequence[Fraction]
-
-
-class FileType(StrEnum):
-    PICTURE = "picture file"
-    SIDECAR = "sidecar file"
 
 
 class Action(StrEnum):
@@ -90,13 +95,35 @@ def nice_meta(obj: Any) -> Any:
 
 
 def get_sidecars(path: Path) -> List[Path]:
-    sidecars: List[Path] = []
+    candidates = [path.with_suffix(ext) for ext in (".acr", ".on1")]
     if path.suffix.upper() in (".JPG", ".HEIC", ".PNG"):
-        for ext in (".AAE",):
-            p = path.with_suffix(ext)
-            if p.is_file():
-                sidecars.append(p)
+        candidates.append(path.with_suffix(".AAE"))
+    candidates.extend(path.with_name(path.name + ext) for ext in (".pp3", ".out.pp3", ".dop"))
+    sidecars = [candidate for candidate in candidates if candidate.is_file()]
+    for find_companion in (find_sidecar, find_json_sidecar):
+        companion = find_companion(path)
+        if companion is not None:
+            sidecars.append(companion.path)
     return sidecars
+
+
+def _rename_files(actions: Sequence[Tuple[Path, Path]]) -> None:
+    completed = []
+    try:
+        for source, target in actions:
+            if target.exists() or target.is_symlink():
+                raise FileExistsError(f"<{target}> already exists")
+            source.rename(target)
+            completed.append((source, target))
+    except OSError:
+        for source, target in reversed(completed):
+            try:
+                if source.exists() or source.is_symlink():
+                    raise FileExistsError(f"<{source}> already exists")
+                target.rename(source)
+            except OSError:
+                logger.exception("Could not roll back rename of <%s> to <%s>", target, source)
+        raise
 
 
 class PictureCache(QtCore.QObject):
@@ -108,6 +135,50 @@ class PictureCache(QtCore.QObject):
     auto_rotate: bool
     process: List[ImageTransformT]
 
+    def _call(
+        self,
+        path: Path,
+        frame: int,
+        auto_rotate: bool,
+        process: Tuple[ImageTransformT, ...],
+        sidecar: Optional[Sidecar],
+        original: bool,
+        picture_sidecar: Optional[Sidecar],
+    ) -> Future:
+        future = self.executor.submit(
+            read_qt_image,
+            path,
+            frame,
+            auto_rotate,
+            process,
+            sidecar.path if sidecar else None,
+            original,
+            picture_sidecar.path if picture_sidecar else None,
+        )
+        with self.futures_lock:
+            self.futures.add(future)
+        return future
+
+    @QtCore.Slot(object, Path, int, object)
+    def _deliver_load(self, load_id: int, path: Path, frame: int, future: Future) -> None:
+        # Check on the GUI thread because a completed load can still be queued when a photo is deleted.
+        if self._pending_loads.pop(load_id, None) is None or load_id < self._last_delivered:
+            self.pic_load_skipped.emit(path, frame)
+            return
+        self._last_delivered = load_id
+
+        try:
+            image = future.result()
+        except CancelledError as e:
+            logger.debug("Cache load cancelled <%s> [frame=%d]", path, frame)
+            self.pic_load_failed.emit(path, frame, e)
+        except Exception as e:
+            logger.exception("Cache load error <%s> [frame=%d]", path, frame)
+            self.pic_load_failed.emit(path, frame, e)
+        else:
+            logger.debug("Cache load fulfilled <%s> [frame=%d]", path, frame)
+            self.pic_loaded.emit(path, frame, image)
+
     def __init__(self, size: Optional[int] = None) -> None:
         super().__init__()
         self.executor = ThreadPoolExecutor(max_workers=IMAGE_LOADER_NUM_WORKERS)
@@ -115,6 +186,7 @@ class PictureCache(QtCore.QObject):
 
         self.auto_rotate = True
         self.process = []
+        self.original = False
 
         self._load_ids = count()
         self._pending_loads: Dict[int, Path] = {}
@@ -123,11 +195,15 @@ class PictureCache(QtCore.QObject):
         self.futures: Set[Future] = set()  # set of non-cached futures
         self.futures_lock = Lock()
 
-    def _call(self, path: Path, frame: int, auto_rotate: bool, process: Tuple[ImageTransformT, ...]) -> Future:
-        future = self.executor.submit(read_qt_image, path, frame, auto_rotate, process)
-        with self.futures_lock:
-            self.futures.add(future)
-        return future
+    def _get(self, path: Path, frame: int, process: Tuple[ImageTransformT, ...]) -> Future:
+        sidecar = find_sidecar(path)
+        picture_sidecar = find_json_sidecar(path)
+        original = self.original and (sidecar is not None or picture_sidecar is not None)
+        return self.get(path, frame, self.auto_rotate, process, sidecar, original, picture_sidecar)
+
+    def set_original(self, original: bool) -> None:
+        self.original = original
+        self._pending_loads.clear()
 
     def put(self, path: Path, frame: int = 0) -> None:
         """Put image in cache using threadpool.
@@ -138,10 +214,10 @@ class PictureCache(QtCore.QObject):
         (if it wasn't already evicted again).
         """
 
-        process = tuple(self.process)
+        process = () if self.original else tuple(self.process)
         logger.debug("Cache put <%s> [frame=%d] [auto_rotate=%s] %r", path, frame, self.auto_rotate, process)
         try:
-            future = self.get(path, frame, self.auto_rotate, process)
+            future = self._get(path, frame, process)
         except RuntimeError as e:
             logger.info("Failed to put to cache: %s", e)
         else:
@@ -156,10 +232,10 @@ class PictureCache(QtCore.QObject):
         (if it wasn't already evicted again).
         """
 
-        process = tuple(self.process)
+        process = () if self.original else tuple(self.process)
         logger.debug("Cache load <%s> [frame=%d] [auto_rotate=%s] %r", path, frame, self.auto_rotate, process)
         try:
-            future = self.get(path, frame, self.auto_rotate, process)
+            future = self._get(path, frame, process)
         except RuntimeError as e:
             logger.info("Failed to load from cache: %s", e)
             self.pic_load_skipped.emit(path, frame)
@@ -225,26 +301,6 @@ class PictureCache(QtCore.QObject):
             self.futures.discard(future)
         self._load_finished.emit(load_id, path, frame, future)
 
-    @QtCore.Slot(object, Path, int, object)
-    def _deliver_load(self, load_id: int, path: Path, frame: int, future: Future) -> None:
-        # Check on the GUI thread because a completed load can still be queued when a photo is deleted.
-        if self._pending_loads.pop(load_id, None) is None or load_id < self._last_delivered:
-            self.pic_load_skipped.emit(path, frame)
-            return
-        self._last_delivered = load_id
-
-        try:
-            image = future.result()
-        except CancelledError as e:
-            logger.debug("Cache load cancelled <%s> [frame=%d]", path, frame)
-            self.pic_load_failed.emit(path, frame, e)
-        except Exception as e:
-            logger.exception("Cache load error <%s> [frame=%d]", path, frame)
-            self.pic_load_failed.emit(path, frame, e)
-        else:
-            logger.debug("Cache load fulfilled <%s> [frame=%d]", path, frame)
-            self.pic_loaded.emit(path, frame, image)
-
     def close(self) -> None:
         self._pending_loads.clear()
         # make a thread-safe copy of the set, since `cancel` can modify the set during iteration.
@@ -300,6 +356,22 @@ class WindowManager(Generic[T]):
         self.tray.setToolTip(self.app_name)
         self.tray.doubleclicked.connect(self.create)
 
+    def _create(self, *, maximized: bool, resolve_city_names: bool, mode: str, config: dict) -> T:
+        kwargs = locals()
+        kwargs.pop("self")
+        logger.debug("Created new window: %s", kwargs)
+        window = self.window_cls(self, resolve_city_names, config)
+        self.windows.add(window)
+        window.set_fit_to_window(mode == "fit")
+        if maximized:
+            window.showMaximized()
+        else:
+            window.show()
+        window.activateWindow()
+        if self.tray is not None:
+            self.tray.setVisible(False)
+        return window
+
     @QtCore.Slot()
     def create(self) -> T:
         return self._create(**self.create_kwargs)
@@ -316,22 +388,6 @@ class WindowManager(Generic[T]):
         _ = kwargs.pop("verbose")  # ignore
         window = self._create(**kwargs)
         window.load_pictures(paths)
-
-    def _create(self, *, maximized: bool, resolve_city_names: bool, mode: str, config: dict) -> T:
-        kwargs = locals()
-        kwargs.pop("self")
-        logger.debug("Created new window: %s", kwargs)
-        window = self.window_cls(self, resolve_city_names, config)
-        self.windows.add(window)
-        window.set_fit_to_window(mode == "fit")
-        if maximized:
-            window.showMaximized()
-        else:
-            window.show()
-        window.activateWindow()
-        if self.tray is not None:
-            self.tray.setVisible(False)
-        return window
 
     def destroy(self, window: T) -> None:
         logger.debug("Destroying one window. Currently %d window(s).", len(self.windows))
@@ -370,6 +426,7 @@ class SortBy(Enum):
 
 
 class PictureWindow(QtWidgets.QMainWindow):
+    displayed_path_changed = QtCore.Signal(object)
     rg: ReverseGeocode = None
 
     last_action: str
@@ -380,6 +437,56 @@ class PictureWindow(QtWidgets.QMainWindow):
     cache_size = IMAGE_CACHE_SIZE
     deleted_subdir = "deleted"
     delete_mode = "move-to-subdir"
+
+    def _show_sidecar_metadata(self, metadata: Optional[SidecarMetadata], warning: Optional[str] = None) -> None:
+        parts = []
+        tags: Tuple[str, ...] = ()
+        if metadata is not None:
+            if metadata.rating is not None:
+                parts.append("Rejected" if metadata.rating == -1 else f"{metadata.rating}/5 stars")
+            if metadata.color_labels:
+                parts.append(", ".join(metadata.color_labels))
+            tags = metadata.tags
+        if tags:
+            parts.append("1 tag" if len(tags) == 1 else f"{len(tags)} tags")
+        tooltip_lines = [*parts, *tags]
+        if warning is not None:
+            parts.append("Sidecar warning")
+            tooltip_lines.append(warning)
+        self.statusbar_sidecar.setText(" · ".join(parts))
+        tooltip = "<br>".join(escape(value) for value in tooltip_lines)
+        self.statusbar_sidecar.setToolTip(tooltip)
+
+    def _view_clear(self, *, keep_selection: bool = False) -> None:
+        if not keep_selection:
+            self.path_idx = -1
+        self.loaded = None
+        self.setWindowTitle(self.wm.app_name)
+        self.statusbar_number.setText(None)
+        self.statusbar_number_multi.setText(None)
+        self.statusbar_filename.setText(None)
+        self.statusbar_filename.setToolTip(None)
+        self.statusbar_filesize.setText(None)
+        self.statusbar_resolution.setText(None)
+        self.statusbar_make.setText(None)
+        self.statusbar_model.setText(None)
+        self.statusbar_info.setText(None)
+        self._show_sidecar_metadata(None)
+        self.statusbar_c2pa.setText(None)
+        self.button_file_saveas.setEnabled(False)
+        self.button_view_depthmap.setEnabled(False)
+        self.action_google_maps.setEnabled(False)
+        self.multi_menu.setEnabled(False)
+
+        self.viewer.clear()
+        self.displayed_path_changed.emit(None)
+
+    def _toggle_filter(self, func: ImageTransformT, checked: bool) -> None:
+        if checked:
+            self.cache.process.append(func)
+        else:
+            self.cache.process.remove(func)
+        self.reload()
 
     def __init__(
         self,
@@ -408,6 +515,8 @@ class PictureWindow(QtWidgets.QMainWindow):
         self.statusbar_make = QtWidgets.QLabel(self)
         self.statusbar_model = QtWidgets.QLabel(self)
         self.statusbar_info = QtWidgets.QLabel(self)
+        self.statusbar_sidecar = QtWidgets.QLabel(self)
+        self.statusbar_sidecar.setTextFormat(QtCore.Qt.PlainText)
         self.statusbar_c2pa = QtWidgets.QLabel(self)
         self.statusbar_scale = QtWidgets.QLabel(self)
         self.statusbar_transforms = QtWidgets.QLabel(self)
@@ -429,6 +538,7 @@ class PictureWindow(QtWidgets.QMainWindow):
         self.statusbar.addWidget(self.statusbar_make)
         self.statusbar.addWidget(self.statusbar_model)
         self.statusbar.addWidget(self.statusbar_info)
+        self.statusbar.addWidget(self.statusbar_sidecar)
         self.statusbar.addWidget(self.statusbar_c2pa)
         self.statusbar.addWidget(self.statusbar_scale)
         self.statusbar.addWidget(self.statusbar_transforms)
@@ -472,6 +582,11 @@ class PictureWindow(QtWidgets.QMainWindow):
         self.button_fit_to_window.setShortcut(QtGui.QKeySequence(QtCore.Qt.SHIFT | QtCore.Qt.Key_F))
         self.button_fit_to_window.triggered[bool].connect(self.on_fit_to_window)
 
+        button_view_original = QAction("&Original", self)
+        button_view_original.setCheckable(True)
+        button_view_original.setStatusTip("Show the image without sidecar edits and filters")
+        button_view_original.toggled.connect(self.on_view_original)
+
         button_view_rotate_cw = QAction("Rotate clockwise", self)
         button_view_rotate_cw.setStatusTip("Rotate picture clockwise (view only)")
         button_view_rotate_cw.setShortcut(QtGui.QKeySequence(QtCore.Qt.CTRL | QtCore.Qt.Key_Period))
@@ -488,33 +603,6 @@ class PictureWindow(QtWidgets.QMainWindow):
         button_view_fullscreen.setStatusTip("Show picture in fullscreen mode")
         button_view_fullscreen.setShortcut(QtGui.QKeySequence.FullScreen)
         button_view_fullscreen.triggered[bool].connect(self.on_view_fullscreen)
-
-        button_auto_rotate = QAction("&Auto-rotate", self)
-        button_auto_rotate.setCheckable(True)
-        button_auto_rotate.setChecked(True)
-        button_auto_rotate.setStatusTip("Rotate image automatically based on metadata")
-        button_auto_rotate.triggered[bool].connect(self.on_filter_auto_rotate)
-
-        button_grayscale = QAction("&Grayscale", self)
-        button_grayscale.setCheckable(True)
-        button_grayscale.setStatusTip("Convert to grayscale")
-        button_grayscale.setShortcut(QtGui.QKeySequence(QtCore.Qt.SHIFT | QtCore.Qt.Key_G))
-        button_grayscale.triggered[bool].connect(self.on_filter_grayscale)
-
-        button_autocontrast = QAction("&Maximize (normalize) image contrast", self)
-        button_autocontrast.setCheckable(True)
-        button_autocontrast.setStatusTip(
-            "This function calculates a histogram of the input image (or mask region), removes cutoff percent of the lightest and darkest pixels from the histogram, and remaps the image so that the darkest pixel becomes black (0), and the lightest becomes white (255)."
-        )
-        button_autocontrast.triggered[bool].connect(self.on_filter_autocontrast)
-
-        button_equalize = QAction("&Histogram equalization", self)
-        button_equalize.setCheckable(True)
-        button_equalize.setStatusTip(
-            "This function applies a non-linear mapping to the input image, in order to create a uniform distribution of grayscale values in the output image."
-        )
-        button_equalize.triggered[bool].connect(self.on_filter_equalize)
-        button_equalize.setShortcut(QtGui.QKeySequence(QtCore.Qt.SHIFT | QtCore.Qt.Key_H))
 
         button_crop_bottom = QAction("&Crop bottom half", self)
         button_crop_bottom.setStatusTip("Losslessly crop away the bottom half of the image (create new file)")
@@ -595,6 +683,7 @@ class PictureWindow(QtWidgets.QMainWindow):
 
         view_menu = self.menu.addMenu("&View")
         view_menu.menuAction().setStatusTip("Actions here only affect the view, they don't modify the image file")
+        view_menu.addAction(button_view_original)
         view_menu.addAction(self.button_fit_to_window)
         view_menu.addAction(button_view_rotate_cw)
         view_menu.addAction(button_view_rotate_ccw)
@@ -606,10 +695,45 @@ class PictureWindow(QtWidgets.QMainWindow):
 
         filters_menu = self.menu.addMenu("&Filters")
         filters_menu.menuAction().setStatusTip("Actions here only affect the view, they don't modify the image file")
-        filters_menu.addAction(button_auto_rotate)
-        filters_menu.addAction(button_grayscale)
-        filters_menu.addAction(button_autocontrast)
-        filters_menu.addAction(button_equalize)
+        auto_rotate = filters_menu.addAction("&Auto-rotate")
+        auto_rotate.setCheckable(True)
+        auto_rotate.setChecked(True)
+        auto_rotate.setStatusTip("Rotate image automatically based on metadata")
+        auto_rotate.triggered[bool].connect(self.on_filter_auto_rotate)
+
+        filters = (
+            ("&Grayscale", grayscale, "Convert to grayscale", QtCore.Qt.SHIFT | QtCore.Qt.Key_G),
+            (
+                "&Maximize (normalize) image contrast",
+                autocontrast,
+                "Stretch visible tones across the available range",
+                None,
+            ),
+            (
+                "&Histogram equalization",
+                equalize_histogram,
+                "Redistribute grayscale tones across the available range.",
+                QtCore.Qt.SHIFT | QtCore.Qt.Key_H,
+            ),
+            ("&Invert colors", invert, "Display a color or grayscale negative", None),
+            ("&Despeckle", despeckle, "Remove isolated specks with a median filter", None),
+            ("&Local contrast (CLAHE)", local_contrast, "Improve contrast in darker and lighter regions", None),
+        )
+        binarization_filters = (
+            ("&Otsu", otsu_threshold, "Choose a threshold automatically and display only black and white", None),
+            ("&Sauvola", sauvola_threshold, "Choose black or white from the nearby pixels", None),
+            ("&Li", li_threshold, "Select a single black-and-white threshold by minimum cross entropy", None),
+        )
+        binarization_menu = QtWidgets.QMenu("&Binarization", filters_menu)
+        for menu, entries in ((filters_menu, filters), (binarization_menu, binarization_filters)):
+            for label, func, tip, shortcut in entries:
+                action = menu.addAction(label)
+                action.setCheckable(True)
+                action.setStatusTip(tip)
+                if shortcut is not None:
+                    action.setShortcut(QtGui.QKeySequence(shortcut))
+                action.triggered[bool].connect(partial(self._toggle_filter, func))
+        filters_menu.addMenu(binarization_menu)
 
         edit_menu = self.menu.addMenu("&Edit")
         edit_menu.menuAction().setStatusTip("Actions here save an edited version of the file to disk")
@@ -677,10 +801,10 @@ class PictureWindow(QtWidgets.QMainWindow):
         if self.resolve_city_names and PictureWindow.rg is None:
             PictureWindow.rg = ReverseGeocode()
 
-        self.user_events: Dict[QtCore.Qt.Key, Tuple[Callable[Concatenate[Path, int, ...], None], tuple]] = {}
+        self.user_events: Dict[QtCore.Qt.Key, Tuple[Callable[Concatenate[Path, ...], None], tuple]] = {}
         self.events: Dict[str, Tuple[Callable, tuple]] = {}
 
-        user_funcs_map: Dict[str, Callable[Concatenate[Path, int, ...], None]] = {
+        user_funcs_map: Dict[str, Callable[Concatenate[Path, ...], None]] = {
             "move_to_subdir": self.move_to_subdir,
         }
         event_classes: Dict[str, Callable[[], Callable]] = {"beep": BeepThread}
@@ -717,10 +841,11 @@ class PictureWindow(QtWidgets.QMainWindow):
             self.events[key] = (obj, tuple(args))
 
         self.confirm_move_sidecare = config.get("confirm_move_sidecare", True)
-        self.actions: Deque = deque(maxlen=UNDO_LIST_SIZE)
+        self.actions: Deque[Tuple[Action, List[Tuple[Path, Path]]]] = deque(maxlen=UNDO_LIST_SIZE)
 
     def _gps(self) -> GpsDms:
-        assert self.loaded is not None
+        if self.loaded is None:
+            raise ValueError("GPS not available")
 
         meta = self.loaded["meta"]
         lat = meta.get("gps-lat")
@@ -743,26 +868,6 @@ class PictureWindow(QtWidgets.QMainWindow):
         self.num_busy -= 1
         if self.num_busy == 0:
             self.unsetCursor()
-
-    def _view_clear(self) -> None:
-        self.path_idx = -1
-        self.loaded = None
-        self.setWindowTitle(self.wm.app_name)
-        self.statusbar_number.setText(None)
-        self.statusbar_number_multi.setText(None)
-        self.statusbar_filename.setText(None)
-        self.statusbar_filename.setToolTip(None)
-        self.statusbar_filesize.setText(None)
-        self.statusbar_resolution.setText(None)
-        self.statusbar_make.setText(None)
-        self.statusbar_model.setText(None)
-        self.statusbar_info.setText(None)
-        self.statusbar_c2pa.setText(None)
-        self.button_file_saveas.setEnabled(False)
-        self.action_google_maps.setEnabled(False)
-        self.multi_menu.setEnabled(False)
-
-        self.viewer.clear()
 
     def _get_pic_paths(self, path: Path) -> List[Path]:
         with MeasureTime() as stopwatch:
@@ -832,8 +937,10 @@ class PictureWindow(QtWidgets.QMainWindow):
 
     def reload(self) -> None:
         if self.path_idx >= 0:
+            path = self.paths[self.path_idx]
+            frame = self.loaded["frame"] if self.loaded and self.loaded["path"] == path else 0
             self.busy_add()
-            self.cache.load(self.paths[self.path_idx])
+            self.cache.load(path, frame)
 
     def load_next(self) -> None:
         if self.path_idx < len(self.paths) - 1:
@@ -888,97 +995,107 @@ class PictureWindow(QtWidgets.QMainWindow):
         else:
             self._view_clear()
 
-    def move_to_subdir(self, path: Path, idx: int, subdir: str, mode: str, ask: bool) -> None:
+    def _remove_from_view(self, path: Path) -> None:
+        if self.loaded and self.loaded["path"] == path:
+            self._view_clear(keep_selection=True)
+        if path not in self.paths:
+            return
+
+        selected_removed = self.paths[self.path_idx] == path
+        self.path_idx -= self.paths[: self.path_idx].count(path)
+        self.paths = [candidate for candidate in self.paths if candidate != path]
+
+        if selected_removed:
+            self._load_after_image_gone(self.path_idx)
+        elif self.loaded and self.loaded["path"] not in self.paths:
+            self.statusbar_number.clear()
+        else:
+            idx = self.paths.index(self.loaded["path"]) if self.loaded else self.path_idx
+            self.statusbar_number.setText(f"{idx + 1}/{len(self.paths)}")
+
+    def _exec_file_dialog(self, dialog: QtWidgets.QDialog, path: Path, set_notice: Callable[[str], None]) -> int:
+        title = dialog.windowTitle()
+        notice = "File not currently displayed"
+        hidden_title = f"{title} ({notice.lower()})"
+
+        def update_notice(displayed_path: Optional[Path]) -> None:
+            is_displayed = displayed_path == path
+            dialog.setWindowTitle(title if is_displayed else hidden_title)
+            set_notice("" if is_displayed else notice)
+
+        update_notice(self.loaded["path"] if self.loaded else None)
+        self.displayed_path_changed.connect(update_notice)
+        try:
+            return dialog.exec_()
+        finally:
+            self.displayed_path_changed.disconnect(update_notice)
+
+    def _confirm_file_action(self, path: Path, title: str, text: str) -> bool:
+        buttons = QtWidgets.QMessageBox.StandardButton
+        dialog = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Question, title, text, buttons.Yes | buttons.No, self)
+        dialog.setTextFormat(QtCore.Qt.PlainText)
+        try:
+            self._exec_file_dialog(dialog, path, dialog.setInformativeText)
+            return dialog.clickedButton() == dialog.button(buttons.Yes)
+        finally:
+            dialog.deleteLater()
+
+    def _confirmed_sidecars(self, path: Path, verb: str) -> List[Path]:
+        sidecars = get_sidecars(path)
+        if not self.confirm_move_sidecare or not sidecars:
+            return sidecars
+
+        paths = ", ".join(f"<{os.fspath(sidecar)}>" for sidecar in sidecars)
+        if self._confirm_file_action(
+            path, f"{verb.capitalize()} sidecar files?", f"Do you want to {verb} sidecar files: {paths}?"
+        ):
+            return sidecars
+        return []
+
+    def move_to_subdir(self, path: Path, subdir: str, mode: str, ask: bool) -> None:
         verb = {
             "move": ("move", "moved", "Move"),
             "delete": ("delete", "deleted", "Delete"),
         }[mode]
 
-        if ask:
-            ret = QtWidgets.QMessageBox.question(self, f"{verb[2]} file?", f"Do you want to {verb[0]} <{path}>?")
+        if ask and not self._confirm_file_action(path, f"{verb[2]} file?", f"Do you want to {verb[0]} <{path}>?"):
+            return
+
+        target_dir = path.parent / subdir
+        target_dir.mkdir(parents=False, exist_ok=True)
+
+        target = target_dir / path.name
+        rename_actions = [(path, target)]
+        for sidecar in self._confirmed_sidecars(path, verb[0]):
+            rename_actions.append((sidecar, target_dir / sidecar.name))
+
+        try:
+            _rename_files(rename_actions)
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(self, f"Cannot {verb[0]} files", str(exc))
+            if not isinstance(exc, FileNotFoundError) or path.exists():
+                return
         else:
-            ret = QtWidgets.QMessageBox.StandardButton.Yes
-
-        if ret == QtWidgets.QMessageBox.StandardButton.Yes:
-            target_dir = path.parent / subdir
-            target_dir.mkdir(parents=False, exist_ok=True)
-
-            target = target_dir / path.name
-            rename_actions = [(path, target, FileType.PICTURE)]
-            sidecars = get_sidecars(path)
-
-            if self.confirm_move_sidecare and sidecars:
-                paths_str = ", ".join(f"<{os.fspath(p)}>" for p in sidecars)
-                ret = QtWidgets.QMessageBox.question(
-                    self, f"{verb[2]} sidecar files?", f"Do you want to {verb[0]} sidecar files: {paths_str}?"
-                )
-            else:
-                ret = QtWidgets.QMessageBox.StandardButton.Yes
-
-            if ret == QtWidgets.QMessageBox.StandardButton.Yes:
-                for path_sidecar in sidecars:
-                    target_sidecar = target_dir / path_sidecar.name
-                    rename_actions.append((path_sidecar, target_sidecar, FileType.SIDECAR))
-            elif ret == QtWidgets.QMessageBox.StandardButton.No:
-                pass
-            else:
-                assert False
-
-            for p, target, file_type in rename_actions:
-                if target.exists():
-                    QtWidgets.QMessageBox.warning(
-                        self,
-                        f"Cannot {verb[0]} {file_type}",
-                        f"<{p}> could not be {verb[1]} because <{target}> already exists.",
-                    )
-                    return
-
-            for p, target, file_type in rename_actions:
-                try:
-                    p.rename(target)
-                except FileNotFoundError:
-                    if file_type == FileType.PICTURE:
-                        self.cache.evict(p)
-                    QtWidgets.QMessageBox.warning(
-                        self,
-                        f"Cannot {verb[0]} {file_type}",
-                        f"<{p}> could not be {verb[1]} because it only existed in cache.",
-                    )
-                    break  # sidecar files are not moved when the original file was not found
-                except Exception as e:
-                    logger.exception("Failed to %s %s <%s>", verb[0], file_type, p)
-                    QtWidgets.QMessageBox.warning(
-                        self, f"Cannot {verb[0]} {file_type}", f"<{p}> could not be {verb[1]}: {e}"
-                    )
-                    return
-                else:
-                    if file_type == FileType.PICTURE:
-                        self.cache.evict(p)
-
             self.actions.append((Action.MOVE_FILES, rename_actions))  # doesn't undo `mkdir`
+        self.cache.evict(path)
 
-            del_path = self.paths.pop(idx)
-            assert del_path == path, f"Deleted {path} from disk, but removed {del_path} from viewer"
-            self._load_after_image_gone(idx)
-        elif ret == QtWidgets.QMessageBox.StandardButton.No:
-            pass
-        else:
-            assert False
+        self._remove_from_view(path)
 
     def delete_current(self) -> None:
-        assert self.loaded is not None
+        if self.loaded is None:
+            return
         path: Path = self.loaded["path"]
-        idx: int = self.loaded["idx"]
 
         if self.delete_mode == "move-to-subdir":
-            self.move_to_subdir(path, idx, self.deleted_subdir, mode="delete", ask=True)
+            self.move_to_subdir(path, self.deleted_subdir, mode="delete", ask=True)
         else:
             raise RuntimeError("Not implemented yet")
 
     def refresh_folder(self) -> None:
         if self.loaded is not None:
-            path: Path = self.loaded["path"]
-            self.load_pictures([path])
+            self.load_pictures([self.loaded["path"]])
+        elif self.path_idx >= 0:
+            self.load_pictures([self.paths[self.path_idx]])
 
     @classmethod
     @lru_cache(1000)
@@ -1014,14 +1131,14 @@ class PictureWindow(QtWidgets.QMainWindow):
         return ", ".join(f"{k}: {nice_meta(meta[v])}" for k, v in vals.items() if meta.get(v) is not None)
 
     def handle_user_event(self, key: QtCore.Qt.Key) -> None:
-        func, args = self.user_events[key]
+        if self.loaded is None:
+            return
 
-        assert self.loaded is not None
+        func, args = self.user_events[key]
         path: Path = self.loaded["path"]
-        idx: int = self.loaded["idx"]
 
         try:
-            func(path, idx, *args)
+            func(path, *args)
         except Exception:
             logger.exception("Failed to run user event %s with args %r", func, args)
 
@@ -1055,6 +1172,11 @@ class PictureWindow(QtWidgets.QMainWindow):
             self.sort_by = SortBy.ModDate
             self.refresh_folder()
 
+    def _show_filename(self, path: Path) -> None:
+        self.setWindowTitle(f"{path.name} - {self.wm.app_name}")
+        self.statusbar_filename.setText(path.name)
+        self.statusbar_filename.setToolTip(os.fspath(path))
+
     @QtCore.Slot(Path, QImageWithBuffer)
     def on_pic_loaded(self, path: Path, frame: int, image: QImageWithBuffer) -> None:
         try:
@@ -1067,21 +1189,20 @@ class PictureWindow(QtWidgets.QMainWindow):
         else:
             prev_date = None
 
-        self.loaded = {"path": path, "frame": frame, "idx": idx, "meta": image.meta}
+        self.loaded = {"path": path, "frame": frame, "meta": image.meta}
         current_date = self.loaded["meta"].get("original")
 
         self.on_date_changed(prev_date, current_date)
 
-        self.setWindowTitle(f"{path.name} - {self.wm.app_name}")
+        self._show_filename(path)
         self.statusbar_number.setText(f"{idx + 1}/{len(self.paths)}")
         self.statusbar_number_multi.setText(f"{frame + 1}/{self.loaded['meta']['n_frames']}")
-        self.statusbar_filename.setText(path.name)
-        self.statusbar_filename.setToolTip(os.fspath(path))
         self.statusbar_filesize.setText(str(path.stat().st_size))
         self.statusbar_resolution.setText(f"{image.width}x{image.height}")
         self.statusbar_make.setText(image.meta.get("make"))
         self.statusbar_model.setText(image.meta.get("model"))
         self.statusbar_info.setText(self.make_cam_info_string(image.meta))
+        self._show_sidecar_metadata(image.meta.get("sidecar-metadata"), image.meta.get("sidecar-warning"))
 
         if image.meta["c2pa"] is True:
             self.statusbar_c2pa.setText("C2PA valid")
@@ -1112,6 +1233,7 @@ class PictureWindow(QtWidgets.QMainWindow):
             self.multi_menu.setEnabled(False)
 
         self.viewer.setPixmap(image.get_pixmap())
+        self.displayed_path_changed.emit(path)
         self.busy_sub()
 
     @QtCore.Slot(Path, Exception)
@@ -1122,23 +1244,12 @@ class PictureWindow(QtWidgets.QMainWindow):
             self.busy_sub()
             return
         if isinstance(e, FileNotFoundError):
-            del_path = self.paths.pop(idx)
-            assert del_path == path, f"{path} was not found on disk, but {del_path} was removed from viewer"
-            self._load_after_image_gone(idx)
+            self._remove_from_view(path)
         elif isinstance(e, CancelledError):
             pass
         else:
+            self._view_clear(keep_selection=True)
             self.statusbar_number.setText(f"{idx + 1}/{len(self.paths)}")
-            self.statusbar_number_multi.setText(None)
-            self.statusbar_filename.setText(None)
-            self.statusbar_filename.setToolTip(None)
-            self.statusbar_filesize.setText(None)
-            self.statusbar_resolution.setText(None)
-            self.statusbar_make.setText(None)
-            self.statusbar_model.setText(None)
-            self.statusbar_info.setText(None)
-            self.statusbar_c2pa.setText(None)
-            self.viewer.clear()
             QtWidgets.QMessageBox.warning(
                 self, "Loading picture failed", f"Loading <{path}> [frame={frame}] failed. {type(e).__name__}: {e}"
             )
@@ -1166,49 +1277,53 @@ class PictureWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot()
     def on_file_rename(self) -> None:
-        assert self.loaded
-        name = self.loaded["path"].name
+        if self.loaded is None:
+            return
+        source = self.loaded["path"]
+        name = source.name
+        label = f'Rename <b style="white-space: pre-wrap">{escape(source.name)}</b>'
+
+        def set_notice(dialog: QtWidgets.QInputDialog, notice: str) -> None:
+            status = f"<br><b>{notice}</b>" if notice else ""
+            dialog.setLabelText(f"{label}{status}<br><br>New filename")
 
         while True:
-            name, ok = QtWidgets.QInputDialog().getText(
-                self, "Rename file", "Filename", QtWidgets.QLineEdit.Normal, name
-            )
-            if ok:
-                target = self.loaded["path"].parent / name
-                rename_actions = [(self.loaded["path"], target, FileType.PICTURE)]
-                sidecars = get_sidecars(self.loaded["path"])
+            dialog = QtWidgets.QInputDialog(self)
+            dialog.setWindowTitle("Rename file")
+            dialog.setTextValue(name)
+            try:
+                accepted = self._exec_file_dialog(dialog, source, partial(set_notice, dialog))
+                name = dialog.textValue()
+            finally:
+                dialog.deleteLater()
+            if accepted:
+                target = source.parent / name
+                rename_actions = [(source, target)]
+                for sidecar in self._confirmed_sidecars(source, "rename"):
+                    if sidecar.name.startswith(source.name + "."):
+                        suffix = sidecar.name[len(source.name) :]
+                        target_sidecar = target.with_name(target.name + suffix)
+                    else:
+                        target_sidecar = target.with_suffix(sidecar.suffix)
+                    rename_actions.append((sidecar, target_sidecar))
 
-                if self.confirm_move_sidecare and sidecars:
-                    paths_str = ", ".join(f"<{os.fspath(p)}>" for p in sidecars)
-                    ret = QtWidgets.QMessageBox.question(
-                        self, "Rename sidecar files?", f"Do you want to rename sidecar files: {paths_str}?"
-                    )
+                try:
+                    _rename_files(rename_actions)
+                except OSError as exc:
+                    QtWidgets.QMessageBox.warning(self, "Renaming files failed", str(exc))
                 else:
-                    ret = QtWidgets.QMessageBox.StandardButton.Yes
-
-                if ret == QtWidgets.QMessageBox.StandardButton.Yes:
-                    for path_sidecar in sidecars:
-                        target_sidecar = path_sidecar.parent / name
-                        rename_actions.append((path_sidecar, target_sidecar, FileType.SIDECAR))
-                elif ret == QtWidgets.QMessageBox.StandardButton.No:
-                    pass
-                else:
-                    assert False
-
-                for _path, target, file_type in rename_actions:
-                    if target.exists():
-                        QtWidgets.QMessageBox.warning(self, f"Renaming {file_type} failed", f"{target} already exists")
-                        break
-                else:
-                    for path, target, file_type in rename_actions:
-                        path.rename(target)
-                        if file_type == FileType.PICTURE:
-                            idx = self.paths.index(path)
-                            self.paths[idx] = target
-                            self.setWindowTitle(f"{target.name} - {self.wm.app_name}")
-                            self.statusbar_filename.setText(target.name)
-                            self.statusbar_filename.setToolTip(os.fspath(target))
+                    self.cache.evict(source)
+                    self.cache.evict(target)
                     self.actions.append((Action.RENAME_FILES, rename_actions))
+                    selected_renamed = self.path_idx >= 0 and self.paths[self.path_idx] == source
+                    self.paths = [target if path == source else path for path in self.paths]
+
+                    if self.loaded and self.loaded["path"] == source:
+                        self.loaded["path"] = target
+                        self._show_filename(target)
+                        self.displayed_path_changed.emit(target)
+                    if selected_renamed:
+                        self.reload()
                     return
             else:
                 break
@@ -1256,6 +1371,11 @@ class PictureWindow(QtWidgets.QMainWindow):
         tr.rotate(90)
         self.viewer.label.transform(tr, "rotate")
 
+    @QtCore.Slot(bool)
+    def on_view_original(self, checked: bool) -> None:
+        self.cache.set_original(checked)
+        self.reload()
+
     @QtCore.Slot()
     def on_view_rotate_ccw(self) -> None:
         tr = QtGui.QTransform()
@@ -1289,40 +1409,15 @@ class PictureWindow(QtWidgets.QMainWindow):
                 pass
 
     @QtCore.Slot(bool)
-    def on_filter_grayscale(self, checked: bool) -> None:
-        if checked:
-            self.cache.process.append(_grayscale)
-        else:
-            self.cache.process.remove(_grayscale)
-        self.reload()
-
-    @QtCore.Slot(bool)
     def on_filter_auto_rotate(self, checked: bool) -> None:
         self.cache.auto_rotate = checked
         self.reload()
 
-    @QtCore.Slot(bool)
-    def on_filter_autocontrast(self, checked: bool) -> None:
-        if checked:
-            self.cache.process.append(ImageOps.autocontrast)
-        else:
-            self.cache.process.remove(ImageOps.autocontrast)
-        self.reload()
-
-    @QtCore.Slot(bool)
-    def on_filter_equalize(self, checked: bool) -> None:
-        if checked:
-            self.cache.process.append(_equalize_hist_skimage)
-        else:
-            self.cache.process.remove(_equalize_hist_skimage)
-        self.reload()
-
     @QtCore.Slot()
     def on_crop_bottom(self) -> None:
-        assert self.loaded is not None
         pm = self.viewer.label.pm
-        path = self.loaded["path"]
-        if pm is not None:
+        if self.loaded is not None and pm is not None:
+            path = self.loaded["path"]
             format = pm.meta["format"]
             if format != "JPEG":
                 QtWidgets.QMessageBox.warning(
@@ -1339,10 +1434,9 @@ class PictureWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot()
     def on_crop_top(self) -> None:
-        assert self.loaded is not None
         pm = self.viewer.label.pm
-        path = self.loaded["path"]
-        if pm is not None:
+        if self.loaded is not None and pm is not None:
+            path = self.loaded["path"]
             format = pm.meta["format"]
             if format != "JPEG":
                 QtWidgets.QMessageBox.warning(
@@ -1363,27 +1457,27 @@ class PictureWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.information(self, "Undo", "Nothing to undo!")
             return
 
-        actionname, args = self.actions[-1]
-        ret = QtWidgets.QMessageBox.question(self, f"Undo {actionname}?", f"Do you want to undo {actionname} {args}?")
+        actionname, renames = self.actions[-1]
+        source, target = renames[0]  # The image comes before its sidecars.
+        if not self._confirm_file_action(target, f"Undo {actionname}?", f"Do you want to undo {actionname} {renames}?"):
+            return
 
-        if ret == QtWidgets.QMessageBox.StandardButton.Yes:
-            if actionname in (Action.MOVE_FILES, Action.RENAME_FILES):
-                for path, target, file_type in args:
-                    target.rename(path)
-                    if file_type == FileType.PICTURE:
-                        self.load_pictures([path])
-            else:
-                assert False, actionname
+        assert actionname in (Action.MOVE_FILES, Action.RENAME_FILES), actionname
+        try:
+            _rename_files([(target, source) for source, target in renames])
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(self, "Undo failed", str(exc))
+            return
 
-            self.actions.pop()
-        elif ret == QtWidgets.QMessageBox.StandardButton.No:
-            pass
-        else:
-            assert False
+        self.actions.pop()
+        self.cache.evict(source)
+        self.cache.evict(target)
+        self.load_pictures([source])
 
     @QtCore.Slot()
     def on_multi_next(self) -> None:
-        assert self.loaded
+        if self.loaded is None:
+            return
         frame = self.loaded["frame"]
         n_frames = self.loaded["meta"]["n_frames"]
         if frame < n_frames - 1:
@@ -1392,7 +1486,8 @@ class PictureWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot()
     def on_multi_prev(self) -> None:
-        assert self.loaded
+        if self.loaded is None:
+            return
         frame = self.loaded["frame"]
         if frame > 0:
             self.busy_add()
@@ -1400,7 +1495,8 @@ class PictureWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot()
     def on_explorer(self) -> None:
-        assert self.loaded
+        if self.loaded is None:
+            return
 
         path = os.fspath(self.loaded["path"])
         show_in_file_manager(path)
@@ -1418,10 +1514,9 @@ class PictureWindow(QtWidgets.QMainWindow):
         webbrowser.open(url)
 
     def _on_edit_rotate(self, target: str) -> None:
-        assert self.loaded is not None
         pm = self.viewer.label.pm
-        path = self.loaded["path"]
-        if pm is not None:
+        if self.loaded is not None and pm is not None:
+            path = self.loaded["path"]
             format = pm.meta["format"]
             try:
                 rotate_save(path, target, format)
@@ -1453,10 +1548,9 @@ class PictureWindow(QtWidgets.QMainWindow):
         self._on_edit_rotate("vflip")
 
     def _on_edit_rotate_meta(self, target: str) -> None:
-        assert self.loaded is not None
         pm = self.viewer.label.pm
-        path = self.loaded["path"]
-        if pm is not None:
+        if self.loaded is not None and pm is not None:
+            path = self.loaded["path"]
             format = pm.meta["format"]
             if format != "JPEG":
                 QtWidgets.QMessageBox.warning(

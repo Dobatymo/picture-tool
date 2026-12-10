@@ -43,6 +43,10 @@ class SharedNdarray:
     strides: Optional[Shape]
     rawsize: int
 
+    @staticmethod
+    def _nbytes(shape: Shape, dtype: np.dtype) -> int:
+        return prod(shape) * dtype.itemsize
+
     def __init__(
         self,
         shm: SharedMemory,
@@ -74,10 +78,6 @@ class SharedNdarray:
         self.offset = offset
         self.strides = strides
         self.rawsize = rawsize or _rawsize
-
-    @staticmethod
-    def _nbytes(shape: Shape, dtype: np.dtype) -> int:
-        return prod(shape) * dtype.itemsize
 
     @property
     def size(self) -> int:
@@ -176,6 +176,20 @@ class SharedNdarray:
 
         return SharedNdarray(self.shm, self.shape, np.dtype(dtype))
 
+    @copy_docs(SharedMemory.close)
+    def close(self) -> None:
+        self.shm.close()
+
+    @copy_docs(SharedMemory.unlink)
+    def unlink(self) -> None:
+        self.shm.unlink()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
     def __str__(self) -> str:
         """String representation of the object.
         `shm.buf` does not show the actual memory contents, but the interpretation regarding offset and strides.
@@ -186,20 +200,6 @@ class SharedNdarray:
         else:
             shm_buf = self.shm.buf[: self.nbytes].hex()
         return f"<SharedNdarray shm.name={self.shm.name} shape={self.shape} dtype={self.dtype.name} strides={self.strides} shm.buf={shm_buf}>"
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *args) -> None:
-        self.close()
-
-    @copy_docs(SharedMemory.close)
-    def close(self) -> None:
-        self.shm.close()
-
-    @copy_docs(SharedMemory.unlink)
-    def unlink(self) -> None:
-        self.shm.unlink()
 
 
 def chunked_parallel_task_mt(

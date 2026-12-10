@@ -59,14 +59,14 @@ def icon_from_data(data: bytes) -> QIcon:
 
 
 class ThumbnailDB(FileDbSimple):
+    def __init__(self, path: str) -> None:
+        FileDbSimple.__init__(self, path, "thumbnails")
+
     @classmethod
     def derived(cls) -> List[Tuple[str, str, str]]:
         return [
             ("thumbnail", "BLOB", "?"),
         ]
-
-    def __init__(self, path: str) -> None:
-        FileDbSimple.__init__(self, path, "thumbnails")
 
 
 class ThumbnailWorker(QThread):
